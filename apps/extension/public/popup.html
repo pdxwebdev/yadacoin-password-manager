@@ -70,6 +70,10 @@
           </p>
           <div class="pm-field">
             <label>Pending</label>
+            <div class="pm-loading" id="requestLoading" hidden>
+              <span class="pm-spinner" aria-hidden="true"></span>
+              <span id="requestLoadingText">Checking for requests…</span>
+            </div>
             <div class="pm-pre" id="requestSummary">No pending request</div>
           </div>
           <div class="pm-field" id="authSameBrowser" hidden>

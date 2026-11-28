@@ -3,10 +3,11 @@
  * Password home SP is resolved automatically (no user Node URL).
  */
 import {
+  BASE_USDC,
   baseReceiveAddress,
+  signPayoutBinding,
   signUsdcPermit,
   baseTokenBalance,
-  unwrapWyda,
   bytesToHex,
   hashPassword,
   hexToBytes,
@@ -158,7 +159,7 @@ async function refreshInception(
 }
 
 /**
- * Canonical payout key for onramp swaps and unwraps.
+ * Canonical payout key for onramp swaps.
  *
  * Only confirmed key events may choose the Yadacoin address. Using a
  * mempool-only rotation (or a cached depth ahead of the chain) could pay an
@@ -697,19 +698,6 @@ async function approveAuthRequest(
   }
 }
 
-async function reportUnwrap(
-  detail: { wallet_address: string; yadacoin_address: string; burn: string },
-  notify = true
-): Promise<void> {
-  const base = await apiBase();
-  await fetch(base.replace(/\/+$/, "") + "/crypto-onramp/unwrap-done", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(detail),
-  }).catch(() => undefined);
-  if (notify) notifyOnramp("YADA_UNWRAP_DONE", detail);
-}
-
 function notifyOnramp(type: string, detail: Record<string, string> = {}): void {
   void chrome.tabs.query({}).then((tabs) => {
     for (const tab of tabs) {
@@ -922,6 +910,7 @@ async function connectAuthHome(): Promise<void> {
 
 chrome.runtime.onInstalled.addListener(() => {
   console.info("Yada Password extension installed", EXT_VERSION);
+  void chrome.storage.local.remove(["yadaPendingUnwrap", "yadaLastUnwrap"]);
   void ensureMigrated();
   void import("../shared/home.js").then((m) => m.refreshTopologyCache()).catch(() => {});
   chrome.alarms.create("yada-auth-home", { periodInMinutes: 1 });
@@ -935,35 +924,332 @@ chrome.runtime.onStartup.addListener(() => {
   void pollPendingSwap().catch(() => {});
 });
 
-async function pollPendingSwap(): Promise<void> {
-  const v = await loadVault();
-  if (!v?.mnemonic) return;
-  const wallet = baseReceiveAddress(v.mnemonic);
-  const username = (v.username || "").replace(/^@/, "");
-  const url =
-    "http://localhost:8111/crypto-onramp/pending-swap?username=" +
-    encodeURIComponent(username) +
-    "&wallet=" +
-    encodeURIComponent(wallet);
-  const res = await fetch(url);
-  if (!res.ok) return;
-  const data = (await res.json()) as { swaps?: { session_id?: string; source_amount?: string; wallet_address?: string; permit_signed?: boolean }[] };
-  const row = (data.swaps || []).find((item) => item?.session_id && !item.permit_signed);
-  if (!row?.session_id) return;
+const AUTO_SWAP_ARM_KEY = "yadaAutoSwapArm";
+const SWAP_RETRY_ALARM = "yada-swap-retry";
+const AUTO_SWAP_ARM_TTL_MS = 24 * 60 * 60 * 1000;
+
+type AutoSwapArm = {
+  wallet_address: string;
+  source_amount?: string;
+  session_id?: string;
+  origin?: string;
+  armed_at: number;
+  expires_at: number;
+};
+
+type PendingSwapRow = {
+  session_id?: string;
+  source_amount?: string;
+  wallet_address?: string;
+  permit_signed?: boolean;
+  created?: number;
+};
+
+/** Every HTTP base that may serve the onramp endpoints for this vault. */
+async function onrampBases(): Promise<string[]> {
+  const stored = await chrome.storage.local.get("yadaOnrampOrigin");
+  const origin = String(stored.yadaOnrampOrigin || "").replace(/\/+$/, "");
+  const base = (await apiBase().catch(() => "")).replace(/\/+$/, "");
+  const bases = new Set<string>();
+  if (origin.startsWith("http")) bases.add(origin);
+  if (base.startsWith("http")) bases.add(base);
+  bases.add("http://127.0.0.1:8111");
+  bases.add("http://localhost:8111");
+  return [...bases];
+}
+
+async function loadAutoSwapArm(): Promise<AutoSwapArm | null> {
+  const got = await chrome.storage.local.get(AUTO_SWAP_ARM_KEY);
+  const arm = got[AUTO_SWAP_ARM_KEY] as AutoSwapArm | undefined;
+  if (!arm?.wallet_address) return null;
+  if (Date.now() > (arm.expires_at || 0)) return null;
+  return arm;
+}
+
+async function armAutoSwap(input: {
+  wallet_address: string;
+  source_amount?: string;
+  session_id?: string;
+  origin?: string;
+}): Promise<void> {
+  if (!input.wallet_address) return;
+  const now = Date.now();
+  const arm: AutoSwapArm = {
+    wallet_address: input.wallet_address,
+    source_amount: String(input.source_amount || ""),
+    session_id: String(input.session_id || ""),
+    origin: String(input.origin || ""),
+    armed_at: now,
+    expires_at: now + AUTO_SWAP_ARM_TTL_MS,
+  };
+  const patch: Record<string, unknown> = { [AUTO_SWAP_ARM_KEY]: arm };
+  if (arm.origin) patch.yadaOnrampOrigin = arm.origin;
+  await chrome.storage.local.remove("yadaPendingSwap");
+  await chrome.storage.local.set(patch);
+}
+
+async function postPendingSwap(saved: Record<string, string>): Promise<void> {
+  const bases = await onrampBases();
+  const results = await Promise.all(
+    bases.map(async (base) => {
+      try {
+        const res = await fetch(base + "/crypto-onramp/pending-swap", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(saved),
+        });
+        return res.ok ? "ok" : String(res.status);
+      } catch {
+        return "network";
+      }
+    })
+  );
+  if (results.includes("ok")) return;
+  throw new Error("the permit was rejected (" + results.join(", ") + ")");
+}
+
+/**
+ * Sign a USDC permit and report it. When `sourceAmount` is omitted the permit
+ * covers the full delivered USDC balance, so an automatic swap cannot be
+ * invalidated by onramp fees reducing the delivered amount.
+ */
+async function performSwap(
+  v: StoredVault,
+  sessionId: string,
+  sourceAmount?: string
+): Promise<Record<string, string>> {
+  if (!v.mnemonic) throw new Error("no vault");
+  const baseUrl = (await apiBase()).replace(/\/+$/, "");
+  const identity = await canonicalPayoutIdentity(v, baseUrl);
+  const permit = await signUsdcPermit(v.mnemonic, sourceAmount);
+  const yadacoinAddress = yadacoinPayoutAddress(identity);
+  const binding = signPayoutBinding(v.mnemonic, yadacoinAddress, permit.r);
+  const saved = {
+    ...permit,
+    session_id: sessionId || "",
+    wallet_address: permit.owner,
+    yadacoin_address: yadacoinAddress,
+    payout_sig: binding.signature,
+    source_amount: sourceAmount || "",
+  };
+  await postPendingSwap(saved);
   const done = await chrome.storage.local.get("yadaFulfilledSwaps");
   const ids = Array.isArray(done.yadaFulfilledSwaps) ? done.yadaFulfilledSwaps : [];
-  if (ids.includes(row.session_id)) return;
-  await chrome.storage.local.set({ yadaPendingSwap: row, yadaOnrampOrigin: "http://localhost:8111" });
+  if (sessionId && !ids.includes(sessionId)) ids.push(sessionId);
+  await chrome.storage.local.set({ yadaFulfilledSwaps: ids.slice(-100) });
+  notifyOnramp("YADA_SWAP_DONE", saved);
+  return saved;
+}
+
+async function scheduleSwapRetry(): Promise<void> {
+  try {
+    await chrome.alarms.create(SWAP_RETRY_ALARM, { delayInMinutes: 1 });
+  } catch {
+    /* alarms unavailable */
+  }
+}
+
+async function markSwapDebug(
+  stage: string,
+  detail: Record<string, unknown> = {}
+): Promise<void> {
+  try {
+    await chrome.storage.local.set({
+      yadaSwapDebug: { stage, at: Date.now(), ...detail },
+    });
+  } catch {
+    /* diagnostics must never break the swap */
+  }
+}
+
+async function ensurePollAlarm(): Promise<void> {
+  try {
+    const existing = await chrome.alarms.get("yada-auth-home");
+    if (!existing) {
+      await chrome.alarms.create("yada-auth-home", { periodInMinutes: 1 });
+    }
+  } catch {
+    /* alarms unavailable */
+  }
+}
+
+/**
+ * Runs on every alarm and startup. With an armed intent this signs and reports
+ * the swap in the background as soon as USDC lands — even if the purchase tab
+ * was closed during Stripe checkout. Without an arm it falls back to the badge/
+ * popup flow so a purchase is never stranded silently.
+ */
+let pollInFlight = false;
+
+async function pollPendingSwap(): Promise<void> {
+  if (pollInFlight) return;
+  pollInFlight = true;
+  try {
+  await markSwapDebug("poll-start");
+  const v = await loadVault();
+  await markSwapDebug("vault", { mnemonic: !!v?.mnemonic, username: v?.username || "" });
+  if (!v?.mnemonic) {
+    await markSwapDebug("no-vault");
+    console.info("[yada-swap] no vault mnemonic");
+    return;
+  }
+  const wallet = baseReceiveAddress(v.mnemonic);
+  const username = (v.username || "").replace(/^@/, "");
+  const arm = await loadAutoSwapArm();
+  const armOrigin = String(arm?.origin || "").replace(/\/+$/, "");
+  // Query only the origin where this purchase was made. Otherwise a local dev
+  // node (127.0.0.1:8111) can answer first with unrelated rows and mask the
+  // real purchase.
+  const bases = armOrigin.startsWith("http") ? [armOrigin] : await onrampBases();
+  let data: { swaps?: PendingSwapRow[] } = {};
+  for (const base of bases) {
+    try {
+      const res = await fetch(
+        base +
+          "/crypto-onramp/pending-swap?username=" +
+          encodeURIComponent(username) +
+          "&wallet=" +
+          encodeURIComponent(wallet),
+        { cache: "no-store" }
+      );
+      if (res.ok) {
+        data = (await res.json()) as { swaps?: PendingSwapRow[] };
+        break;
+      }
+    } catch {
+      /* try the next base */
+    }
+  }
+  if (!arm) await chrome.alarms.clear(SWAP_RETRY_ALARM).catch(() => undefined);
+  if (arm?.session_id) {
+    const signed = (data.swaps || []).some(
+      (item) => item.session_id === arm.session_id && item.permit_signed
+    );
+    if (signed) {
+      // Another instance already signed this purchase; stop retrying.
+      await markSwapDebug("already-signed", { session: arm.session_id });
+      await chrome.storage.local.remove(AUTO_SWAP_ARM_KEY).catch(() => undefined);
+      await chrome.alarms.clear(SWAP_RETRY_ALARM).catch(() => undefined);
+      return;
+    }
+  }
+  const done = await chrome.storage.local.get("yadaFulfilledSwaps");
+  const ids = Array.isArray(done.yadaFulfilledSwaps) ? done.yadaFulfilledSwaps : [];
+  const unsigned = (data.swaps || []).filter(
+    (item): item is PendingSwapRow & { session_id: string } =>
+      !!item?.session_id && !item.permit_signed
+  );
+  if (!unsigned.length) {
+    await markSwapDebug("no-unsigned", {
+      rows: (data.swaps || []).length,
+      arm_session: arm?.session_id || "",
+    });
+    console.info("[yada-swap] no unsigned rows", {
+      rows: (data.swaps || []).length,
+      arm: !!arm,
+    });
+    return;
+  }
+  const armActive =
+    !!arm && arm.wallet_address.toLowerCase() === wallet.toLowerCase();
+  const windowStart = arm ? Math.floor(arm.armed_at / 1000) - 120 : 0;
+  // Select the row from this armed purchase explicitly. When the arm carries a
+  // session id, use it even if a later re-arm moved the time window past the row
+  // (revisiting the onramp page re-arms with a fresh armed_at). Older abandoned
+  // rows must not block it, and must not trigger the popup.
+  const armedRow = armActive
+    ? arm?.session_id
+      ? unsigned.find((item) => item.session_id === arm.session_id)
+      : unsigned.find((item) => (item.created || 0) >= windowStart)
+    : undefined;
+
+  if (armedRow && arm) {
+    let balance = 0n;
+    try {
+      balance = BigInt(await baseTokenBalance(v.mnemonic, BASE_USDC));
+    } catch (err) {
+      await markSwapDebug("balance-error", {
+        message: err instanceof Error ? err.message : String(err),
+      });
+      console.warn("[yada-swap] base balance check failed", err);
+      balance = 0n;
+    }
+    if (balance <= 0n) {
+      await markSwapDebug("waiting-usdc", {
+        session: armedRow.session_id,
+        balance: balance.toString(),
+      });
+      console.info("[yada-swap] waiting for USDC", { session: armedRow.session_id });
+      // Payment confirmed but USDC has not landed yet; retry shortly even if the
+      // periodic alarm was lost (extension reload keeps the arm but not the alarm).
+      await scheduleSwapRetry();
+      return;
+    }
+    // Sign for the purchase amount only when the wallet holds more than it, so USDC
+    // the user already had is not swept up. A fee-reduced delivery signs the full balance.
+    const purchased = arm.source_amount ? Number(arm.source_amount) : NaN;
+    const cap = Number.isFinite(purchased) && purchased > 0 ? BigInt(Math.round(purchased * 1e6)) : 0n;
+    const signAmount = cap > 0n && balance > cap ? arm.source_amount : undefined;
+    try {
+      await performSwap(v, armedRow.session_id, signAmount);
+      await markSwapDebug("posted", { session: armedRow.session_id, signAmount });
+      console.info("[yada-swap] posted permit", { session: armedRow.session_id, signAmount });
+      await chrome.storage.local.remove([AUTO_SWAP_ARM_KEY, "yadaPendingSwap"]);
+      await chrome.alarms.clear(SWAP_RETRY_ALARM).catch(() => undefined);
+      await chrome.action.setBadgeText({ text: "" });
+      return;
+    } catch (err) {
+      await markSwapDebug("sign-error", {
+        message: err instanceof Error ? err.message : String(err),
+      });
+      console.warn("[yada-swap] automatic sign failed", err);
+      await chrome.storage.local.remove(AUTO_SWAP_ARM_KEY).catch(() => undefined);
+      await chrome.alarms.clear(SWAP_RETRY_ALARM).catch(() => undefined);
+      /* fall through to the popup so a failed automatic swap is never silent */
+    }
+  }
+
+  if (armActive && !armedRow) {
+    // Armed purchase whose row has not been created by the webhook yet.
+    await markSwapDebug("no-armed-row", {
+      arm_session: arm?.session_id || "",
+      unsigned: unsigned.map((item) => item.session_id).slice(0, 5),
+    });
+    await scheduleSwapRetry();
+    return;
+  }
+
+  // Unarmed (e.g. a new browser) or the automatic swap failed: surface only recent
+  // rows so abandoned purchases do not reopen the popup every minute.
+  const recentStart = Math.floor(Date.now() / 1000) - 24 * 60 * 60;
+  const handled = new Set(ids);
+  const recentPool = unsigned.filter((item) => !handled.has(item.session_id));
+  const recent = (armedRow ? [armedRow] : recentPool).find(
+    (item) => (item.created || 0) >= recentStart
+  );
+  if (!recent) return;
+  await chrome.storage.local.set({
+    yadaPendingSwap: recent,
+    yadaOnrampOrigin: arm?.origin || bases[0] || "http://localhost:8111",
+  });
   await chrome.action.setBadgeText({ text: "1" });
   const open = chrome.action.openPopup;
   if (open) await open().catch(() => undefined);
+  } finally {
+    pollInFlight = false;
+  }
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === SWAP_RETRY_ALARM) {
+    void pollPendingSwap().catch(() => {});
+    return;
+  }
   if (alarm.name !== "yada-auth-home") return;
   void connectAuthHome().catch(() => {});
   void pollPendingSwap().catch(() => {});
 });
+void ensurePollAlarm();
 void pollPendingSwap().catch(() => {});
 
 chrome.runtime.onConnect.addListener(() => {});
@@ -971,16 +1257,28 @@ chrome.runtime.onConnect.addListener(() => {});
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") return false;
 
-  if (message.type === "YADA_STORE_PENDING_SWAP") {
-    void chrome.storage.local.set({
-      yadaPendingSwap: {
-        session_id: message.session_id,
-        source_amount: message.source_amount,
-        wallet_address: message.wallet_address,
-      },
-      yadaOnrampOrigin: message.origin,
-    });
-    void chrome.action.setBadgeText({ text: "1" });
+  if (message.type === "YADA_POLL_SWAP") {
+    void pollPendingSwap().catch(() => undefined);
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (
+    message.type === "YADA_STORE_PENDING_SWAP" ||
+    message.type === "YADA_ARM_AUTO_SWAP"
+  ) {
+    const msg = message as {
+      wallet_address?: string;
+      source_amount?: string;
+      session_id?: string;
+      origin?: string;
+    };
+    void armAutoSwap({
+      wallet_address: String(msg.wallet_address || ""),
+      source_amount: String(msg.source_amount || ""),
+      session_id: String(msg.session_id || ""),
+      origin: String(msg.origin || ""),
+    }).then(() => pollPendingSwap().catch(() => undefined));
     sendResponse({ ok: true });
     return false;
   }
@@ -1118,38 +1416,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: false, message: "no vault" });
           return;
         }
-        const baseUrl = (await apiBase()).replace(/\/+$/, "");
-        const identity = await canonicalPayoutIdentity(v, baseUrl);
-        const permit = await signUsdcPermit(v.mnemonic, (message as { source_amount?: string }).source_amount);
-        await chrome.storage.local.remove("yadaPendingSwap");
-        const done = await chrome.storage.local.get("yadaFulfilledSwaps");
-        const ids = Array.isArray(done.yadaFulfilledSwaps) ? done.yadaFulfilledSwaps : [];
-        const sessionId = (message as { sessionId?: string }).sessionId;
-        if (sessionId && !ids.includes(sessionId)) ids.push(sessionId);
-        await chrome.storage.local.set({ yadaFulfilledSwaps: ids.slice(-100) });
-        const saved = {
-          ...permit,
-          session_id: sessionId || "",
-          wallet_address: permit.owner,
-          yadacoin_address: yadacoinPayoutAddress(identity),
-          source_amount: (message as { source_amount?: string }).source_amount || "",
-        };
-        const storedOrigin = await chrome.storage.local.get("yadaOnrampOrigin");
-        const bases = new Set([
-          "http://127.0.0.1:8111",
-          "http://localhost:8111",
-          String(storedOrigin.yadaOnrampOrigin || "").replace(/\/+$/, ""),
-          baseUrl,
-        ]);
-        await Promise.all([...bases].filter((base) => base.startsWith("http")).map((base) =>
-          fetch(base + "/crypto-onramp/pending-swap", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(saved),
-          }).catch(() => undefined)
-        ));
-        notifyOnramp("YADA_SWAP_DONE", saved);
-        sendResponse({ ok: true, ...permit, yadacoin_address: yadacoinPayoutAddress(identity) });
+        const msg = message as { sessionId?: string; source_amount?: string };
+        const sessionId = String(msg.sessionId || "");
+        const saved = await performSwap(v, sessionId, msg.source_amount);
+        await chrome.storage.local.remove(["yadaPendingSwap", AUTO_SWAP_ARM_KEY]);
+        sendResponse({ ok: true, ...saved });
       } catch (e) {
         sendResponse({ ok: false, message: e instanceof Error ? e.message : String(e) });
       }
@@ -1173,79 +1444,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (message.type === "YADA_PREPARE_UNWRAP") {
-    void (async () => {
-      try {
-        const v = await loadVault();
-        if (!v?.mnemonic) {
-          sendResponse({ ok: false });
-          return;
-        }
-        const baseUrl = await apiBase();
-        const identity = await canonicalPayoutIdentity(v, baseUrl);
-        await chrome.storage.local.set({
-          yadaPendingUnwrap: {
-            amount: "WYDA balance",
-            yadacoin_address: yadacoinPayoutAddress(identity),
-            wallet_address: baseReceiveAddress(v.mnemonic),
-          },
-        });
-        sendResponse({ ok: true });
-      } catch (e) {
-        sendResponse({ ok: false, message: e instanceof Error ? e.message : String(e) });
-      }
-    })();
-    return true;
-  }
-
-  if (message.type === "YADA_UNWRAP_YDA") {
-    void (async () => {
-      try {
-        let v = await loadVault();
-        if (!v?.mnemonic) throw new Error("no vault");
-        const baseUrl = await apiBase();
-        const identity = await canonicalPayoutIdentity(v, baseUrl);
-        const yadacoinAddress = yadacoinPayoutAddress(identity);
-        const burned = await unwrapWyda(v.mnemonic, yadacoinAddress);
-        await chrome.storage.local.set({
-          yadaLastUnwrap: {
-            wallet_address: baseReceiveAddress(v.mnemonic),
-            yadacoin_address: yadacoinAddress,
-            burn: burned.burn,
-            at: Date.now(),
-          },
-        });
-        await chrome.storage.local.remove("yadaPendingUnwrap");
-        await reportUnwrap({
-          wallet_address: baseReceiveAddress(v.mnemonic),
-          yadacoin_address: yadacoinAddress,
-          burn: burned.burn,
-        });
-        sendResponse({
-          ok: true,
-          burn: burned.burn,
-          request: "",
-          amount: burned.amount,
-          yadacoin_address: yadacoinAddress,
-        });
-      } catch (e) {
-        sendResponse({ ok: false, message: e instanceof Error ? e.message : String(e) });
-      }
-    })();
-    return true;
-  }
-
-  if (message.type === "YADA_PAYOUT_STATUS") {
-    void chrome.storage.local.get(["yadaPendingUnwrap", "yadaLastUnwrap"]).then((stored) => {
-      sendResponse({
-        ok: true,
-        pendingUnwrap: stored.yadaPendingUnwrap || null,
-        lastUnwrap: stored.yadaLastUnwrap || null,
-      });
-    });
-    return true;
-  }
-
   if (message.type === "YADA_CLIENT_IDENTITY") {
     void (async () => {
       try {
@@ -1255,10 +1453,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
         const address = baseReceiveAddress(v.mnemonic);
+        const payoutIdentity = unlockIdentity(v.mnemonic, v.secondFactor, v.username, {
+          identityType: v.identityType,
+          mainDepth: v.mainDepth,
+          tipPrevPkh: v.tipPrevPkh,
+        });
         sendResponse({
           ok: true,
           username: (v.username || "").replace(/^@/, ""),
           identity: vaultIdFromData(v),
+          yadacoinAddress: yadacoinPayoutAddress(payoutIdentity),
           baseAddress: address,
           inceptionDone: !!v.inceptionDone,
           extVersion: EXT_VERSION,
@@ -1608,16 +1812,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   return false;
-});
-
-void chrome.storage.local.get("yadaLastUnwrap").then((stored) => {
-  const last = stored.yadaLastUnwrap as { wallet_address?: string; yadacoin_address?: string; burn?: string } | undefined;
-  if (!last?.burn || !last.wallet_address) return;
-  return reportUnwrap({
-    wallet_address: last.wallet_address,
-    yadacoin_address: last.yadacoin_address || "",
-    burn: last.burn,
-  }, false);
 });
 
 void connectAuthHome().catch(() => {});

@@ -51,21 +51,6 @@ window.addEventListener("message", (event) => {
     });
   }
 
-  if (data.type === "YADA_PAYOUT_STATUS") {
-    const requestId = data.requestId;
-    chrome.runtime.sendMessage({ type: "YADA_PAYOUT_STATUS" }, (response) => {
-      const err = chrome.runtime.lastError;
-      window.postMessage(
-        {
-          type: "YADA_PAYOUT_STATUS_RESULT",
-          requestId,
-          ...(err ? { ok: false, message: err.message } : response || { ok: false, message: "no response" }),
-        },
-        location.origin
-      );
-    });
-  }
-
   if (data.type === "YADA_PASSWORD_USE_HOME") {
     chrome.runtime.sendMessage(
       {
@@ -289,7 +274,7 @@ window.addEventListener("message", (event) => {
 
 chrome.runtime.onMessage.addListener((msg) => {
   if (!msg) return;
-  if (msg.type === "YADA_SWAP_DONE" || msg.type === "YADA_UNWRAP_DONE") {
+  if (msg.type === "YADA_SWAP_DONE") {
     window.postMessage(msg, location.origin);
     return;
   }

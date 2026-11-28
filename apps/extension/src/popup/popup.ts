@@ -360,7 +360,6 @@ interface PendingSwap {
 let pendingRemote: PasswordAuthRequestPayload | null = null;
 let pendingNodeUrl = "";
 let pendingSwap: PendingSwap | null = null;
-let pendingUnwrap: { amount?: string; yadacoin_address?: string; wallet_address?: string } | null = null;
 
 async function markSwapHandled(sessionId: string | undefined): Promise<void> {
   if (!sessionId) return;
@@ -412,7 +411,7 @@ function renderPendingRequest(
   }
   if (codeInput) codeInput.value = "";
   if (!p) {
-    if (!pendingSwap && !pendingUnwrap) {
+    if (!pendingSwap) {
       summary.textContent = "No pending request";
       approve.disabled = true;
       deny.disabled = true;
@@ -420,7 +419,6 @@ function renderPendingRequest(
     return;
   }
   pendingSwap = null;
-  pendingUnwrap = null;
   summary.textContent = [
     `action: ${p.action}`,
     `site: ${p.site}`,
@@ -439,7 +437,64 @@ function sameNode(a: string, b: string): boolean {
   return a.replace(/\/+$/, "").toLowerCase() === b.replace(/\/+$/, "").toLowerCase();
 }
 
+let requestLoadingTimer: number | undefined;
+
+function setRequestLoading(on: boolean, text?: string): void {
+  const box = $("requestLoading") as HTMLElement | null;
+  const label = $("requestLoadingText");
+  if (!box) return;
+  if (text && label) label.textContent = text;
+  window.clearTimeout(requestLoadingTimer);
+  if (on) {
+    // Show only when the fetch is slow enough to notice, to avoid flicker.
+    requestLoadingTimer = window.setTimeout(() => {
+      box.hidden = false;
+    }, 150);
+  } else {
+    box.hidden = true;
+  }
+}
+
+async function showAutoSwapWaiting(): Promise<void> {
+  if (pendingSwap || pendingRemote) return;
+  const got = await chrome.storage.local.get(["yadaAutoSwapArm", "yadaSwapDebug"]);
+  const arm = got.yadaAutoSwapArm as { expires_at?: number } | undefined;
+  if (!arm || Date.now() > Number(arm.expires_at || 0)) return;
+  const box = $("requestLoading") as HTMLElement | null;
+  const label = $("requestLoadingText");
+  if (!box) return;
+  if (label) {
+    const dbg = got.yadaSwapDebug as
+      | { stage?: string; message?: string; balance?: string; rows?: number }
+      | undefined;
+    let detail = "";
+    if (dbg?.stage) {
+      detail = " [" + dbg.stage;
+      if (dbg.message) detail += ": " + dbg.message;
+      else if (dbg.stage === "waiting-usdc") {
+        detail += ": " + (Number(dbg.balance || 0) / 1e6).toFixed(2) + " USDC";
+      } else if (typeof dbg.rows === "number") {
+        detail += ": " + dbg.rows + " rows";
+      }
+      detail += "]";
+    }
+    label.textContent =
+      "Automatic swap pending. Waiting for USDC and signing in the background…" + detail;
+  }
+  box.hidden = false;
+}
+
 async function drainPendingRequests(): Promise<void> {
+  setRequestLoading(true, "Checking for requests…");
+  try {
+    await drainPendingRequestsInner();
+  } finally {
+    setRequestLoading(false);
+  }
+  await showAutoSwapWaiting();
+}
+
+async function drainPendingRequestsInner(): Promise<void> {
   const v = await loadVault();
   if (!v?.mnemonic) {
     renderPendingRequest(null);
@@ -453,24 +508,6 @@ async function drainPendingRequests(): Promise<void> {
     public_key: id.k0.publicKeyHex,
     inception_pkh: id.k0.address,
   };
-  const unwrapStored = await chrome.storage.local.get("yadaPendingUnwrap");
-  const unwrap = unwrapStored.yadaPendingUnwrap as { amount?: string; yadacoin_address?: string } | undefined;
-  if (unwrap && /^\d+$/.test(String(unwrap.amount || ""))) {
-    const payout = unwrap.yadacoin_address || identityFromStored(v).tipSigner.address;
-    pendingUnwrap = { ...unwrap, yadacoin_address: payout };
-    pendingRemote = null;
-    pendingSwap = null;
-    $("requestSummary").textContent = [
-      "action: unwrap WYDA to YDA",
-      `amount: ${unwrap.amount}`,
-      `yadacoin: ${payout}`,
-    ].join("\n");
-    ($("approveRequestBtn") as HTMLButtonElement).disabled = false;
-    ($("denyRequestBtn") as HTMLButtonElement).disabled = false;
-    showAlert("Pending unwrap to Yadacoin", "success");
-    setTab("request");
-    return;
-  }
   let swap: PendingSwap | null = null;
   try {
     swap = await loadPendingSwap();
@@ -481,12 +518,37 @@ async function drainPendingRequests(): Promise<void> {
   if (swap) {
     pendingSwap = swap;
     pendingRemote = null;
-    pendingUnwrap = null;
+    const dbgGot = await chrome.storage.local.get("yadaSwapDebug");
+    const dbg = dbgGot.yadaSwapDebug as
+      | {
+          stage?: string;
+          message?: string;
+          balance?: string;
+          rows?: number;
+          mnemonic?: boolean;
+          username?: string;
+          at?: number;
+        }
+      | undefined;
+    let auto = "auto: (background has not reported)";
+    if (dbg?.stage) {
+      auto = "auto: " + dbg.stage;
+      if (dbg.message) auto += ": " + dbg.message;
+      if (dbg.stage === "vault") {
+        auto += `: mnemonic=${dbg.mnemonic ? "yes" : "no"} user=${dbg.username || "—"}`;
+      } else if (dbg.stage === "waiting-usdc") {
+        auto += ": " + (Number(dbg.balance || 0) / 1e6).toFixed(2) + " USDC";
+      } else if (typeof dbg.rows === "number") {
+        auto += ": " + dbg.rows + " rows";
+      }
+      if (dbg.at) auto += " @" + new Date(dbg.at).toLocaleTimeString();
+    }
     $("requestSummary").textContent = [
       "action: swap USDC to WYDA",
       `amount: ${swap.source_amount || "all"}`,
       `wallet: ${swap.wallet_address || "—"}`,
       `session: ${swap.session_id || "—"}`,
+      auto,
     ].join("\n");
     ($("approveRequestBtn") as HTMLButtonElement).disabled = false;
     ($("denyRequestBtn") as HTMLButtonElement).disabled = false;
@@ -570,27 +632,6 @@ async function drainPendingRequests(): Promise<void> {
       lastErr = e instanceof Error ? e.message : String(e);
     }
   }
-  if (!first) {
-    const stored = await chrome.storage.local.get("yadaPendingUnwrap");
-    const unwrap = stored.yadaPendingUnwrap as { amount?: string; yadacoin_address?: string } | undefined;
-    if (unwrap && !/^\d+$/.test(String(unwrap.amount || ""))) {
-      await chrome.storage.local.remove("yadaPendingUnwrap");
-    } else if (unwrap) {
-      pendingUnwrap = unwrap;
-      pendingRemote = null;
-      pendingSwap = null;
-      $("requestSummary").textContent = [
-        "action: unwrap WYDA to YDA",
-        `amount: ${unwrap.amount || "WYDA balance"}`,
-      `yadacoin: ${unwrap.yadacoin_address || "tip address"}`,
-      ].join("\n");
-      ($("approveRequestBtn") as HTMLButtonElement).disabled = false;
-      ($("denyRequestBtn") as HTMLButtonElement).disabled = false;
-      showAlert("Pending unwrap to Yadacoin", "success");
-      setTab("request");
-      return;
-    }
-  }
   renderPendingRequest(first, from);
   if (first) {
     showAlert(`Pending ${first.action} for ${first.site}`, "success");
@@ -610,30 +651,15 @@ async function drainPendingRequests(): Promise<void> {
 function setApproveBusy(busy: boolean): void {
   const approve = $("approveRequestBtn") as HTMLButtonElement;
   const deny = $("denyRequestBtn") as HTMLButtonElement;
-  approve.disabled = busy || (!pendingRemote && !pendingSwap && !pendingUnwrap);
-  deny.disabled = busy || (!pendingRemote && !pendingSwap && !pendingUnwrap);
+  approve.disabled = busy || (!pendingRemote && !pendingSwap);
+  deny.disabled = busy || (!pendingRemote && !pendingSwap);
   approve.textContent = busy ? "Approving…" : "Approve";
 }
 
 async function approvePendingRequest(): Promise<void> {
-  if (pendingUnwrap) {
-    setApproveBusy(true);
-    const res = (await chrome.runtime.sendMessage({ type: "YADA_UNWRAP_YDA" })) as {
-      ok?: boolean;
-      message?: string;
-      request?: string;
-      yadacoin_address?: string;
-      burn?: string;
-    } | undefined;
-    setApproveBusy(false);
-    if (!res?.ok) throw new Error(res?.message || "unwrap failed");
-    pendingUnwrap = null;
-    renderPendingRequest(null);
-    showAlert(`Pay ${res.yadacoin_address || ""} burn ${res.burn || ""}`, "success");
-    return;
-  }
   if (pendingSwap) {
     setApproveBusy(true);
+    await chrome.storage.local.remove("yadaAutoSwapArm").catch(() => undefined);
     const sessionId = pendingSwap.session_id;
     const res = (await chrome.runtime.sendMessage({ type: "YADA_SWAP_USDC", sessionId, source_amount: pendingSwap.source_amount })) as { ok?: boolean; message?: string; swap?: string } | undefined;
     setApproveBusy(false);
@@ -690,13 +716,6 @@ async function approvePendingRequest(): Promise<void> {
 }
 
 async function denyPendingRequest(): Promise<void> {
-  if (pendingUnwrap) {
-    pendingUnwrap = null;
-    await chrome.storage.local.remove("yadaPendingUnwrap");
-    renderPendingRequest(null);
-    showAlert("Unwrap denied", "success");
-    return;
-  }
   if (pendingSwap) {
     const sessionId = pendingSwap.session_id;
     if (sessionId) {
@@ -772,14 +791,14 @@ async function swapOrigins(): Promise<string[]> {
     const origin = String(value || "").replace(/\/+$/, "");
     if (origin.startsWith("http")) out.add(origin);
   };
-  add("http://localhost:8111");
-  add("http://127.0.0.1:8111");
-  for (const origin of await onrampOrigins()) add(origin);
-  add(await getActiveOrigin());
   const remembered = await chrome.storage.local.get("yadaOnrampOrigin");
   add(remembered.yadaOnrampOrigin);
   const v = await loadVault();
   add(v?.nodeUrl);
+  for (const origin of await onrampOrigins()) add(origin);
+  add(await getActiveOrigin());
+  add("http://localhost:8111");
+  add("http://127.0.0.1:8111");
   return [...out];
 }
 
@@ -808,7 +827,11 @@ async function loadPendingSwap(): Promise<PendingSwap | null> {
         if (item?.session_id) rows.push(item);
       }
       if (data.swaps?.length) {
-        await chrome.storage.local.set({ yadaOnrampOrigin: base.replace(/\/+$/, "") });
+        const origin = base.replace(/\/+$/, "");
+        // Never let a local dev node become the remembered onramp origin.
+        if (!/^https?:\/\/(localhost|127\.0\.0\.1)([:/]|$)/i.test(origin)) {
+          await chrome.storage.local.set({ yadaOnrampOrigin: origin });
+        }
       }
     } catch {
       continue;
@@ -864,6 +887,22 @@ async function refreshStatus() {
 async function main() {
   await bootTheme();
   await loadSettings();
+  // Opening the popup is a user gesture: wake the service worker, make sure the
+  // background poll alarm exists, and let an armed pending swap sign now.
+  void chrome.alarms.create("yada-auth-home", { periodInMinutes: 1 }).catch(() => undefined);
+  void chrome.runtime
+    .sendMessage({ type: "YADA_POLL_SWAP" })
+    .catch(async (e) => {
+      await chrome.storage.local
+        .set({
+          yadaSwapDebug: {
+            stage: "poll-wake-failed",
+            message: e instanceof Error ? e.message : String(e),
+            at: Date.now(),
+          },
+        })
+        .catch(() => undefined);
+    });
 
   await store.migrateLegacy(LEGACY_KEYS.extension);
 
@@ -948,6 +987,7 @@ async function main() {
   });
   $("refreshRequestBtn").addEventListener("click", () => {
     activeAuthRpToken = "";
+    void chrome.runtime.sendMessage({ type: "YADA_POLL_SWAP" }).catch(() => undefined);
     void drainPendingRequests().catch((e) =>
       showAlert(e instanceof Error ? e.message : String(e), "error")
     );
@@ -1210,6 +1250,17 @@ async function main() {
       if (tab?.id) await chrome.tabs.reload(tab.id);
     } catch (e) {
       showAlert(e instanceof Error ? e.message : String(e), "error");
+    }
+  });
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local") return;
+    if (
+      changes.yadaAutoSwapArm ||
+      changes.yadaFulfilledSwaps ||
+      changes.yadaSwapDebug
+    ) {
+      void drainPendingRequests().catch(() => undefined);
     }
   });
 
