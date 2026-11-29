@@ -234,6 +234,24 @@ export function isAlreadyInceptedError(message: string | undefined): boolean {
   );
 }
 
+export async function confirmInceptionVisible(
+  api: NodeApi,
+  identity: VaultIdentity,
+  attempts = 5,
+  delayMs = 2000
+): Promise<boolean> {
+  for (let i = 0; i < attempts; i += 1) {
+    const status = await fetchInceptionStatus(
+      api,
+      identity.k0.publicKeyHex,
+      identity.username
+    ).catch(() => null);
+    if (status?.incepted) return true;
+    if (i < attempts - 1) await new Promise((r) => setTimeout(r, delayMs));
+  }
+  return false;
+}
+
 export type PublishedKelTip = {
   counter: number;
   publicKeyHash: string;
@@ -253,12 +271,13 @@ function kelEntryIsMempool(entry: any): boolean {
 
 /** Highest on-chain event. The next signer is its prerotated address. */
 export function latestPublishedKelTip(
-  entries: unknown[] | undefined | null
+  entries: unknown[] | undefined | null,
+  opts?: { includeMempool?: boolean }
 ): PublishedKelTip | null {
   if (!Array.isArray(entries)) return null;
   let best: PublishedKelTip | null = null;
   for (const entry of entries) {
-    if (kelEntryIsMempool(entry)) continue;
+    if (!opts?.includeMempool && kelEntryIsMempool(entry)) continue;
     const prerotatedKeyHash = kelField(entry, "prerotated_key_hash");
     const publicKeyHash = kelField(entry, "public_key_hash");
     if (!prerotatedKeyHash || !publicKeyHash) continue;
@@ -452,7 +471,7 @@ export function identityFromInceptionStatus(
 export async function syncInceptionFromNode(
   api: NodeApi,
   identity: VaultIdentity,
-  opts?: { onchainOnly?: boolean }
+  opts?: { onchainOnly?: boolean; includeMempool?: boolean }
 ): Promise<{
   identity: VaultIdentity;
   inceptionDone: boolean;
@@ -474,7 +493,9 @@ export async function syncInceptionFromNode(
   );
   const tip =
     kel.ok && Array.isArray(kel.body?.key_event_log)
-      ? latestPublishedKelTip(kel.body.key_event_log)
+      ? latestPublishedKelTip(kel.body.key_event_log, {
+          includeMempool: !!opts?.includeMempool,
+        })
       : null;
   if (!tip) {
     return {

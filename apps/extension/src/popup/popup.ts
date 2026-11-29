@@ -3,8 +3,10 @@ import {
   broadcastTxns,
   buildInceptionTxn,
   bytesToHex,
+  confirmInceptionVisible,
   createVaultSeed,
   fetchPendingAuthSessions,
+  getPasswordHome,
   hexToBytes,
   identityAfterInception,
   isAlreadyInceptedError,
@@ -508,54 +510,11 @@ async function drainPendingRequestsInner(): Promise<void> {
     public_key: id.k0.publicKeyHex,
     inception_pkh: id.k0.address,
   };
-  let swap: PendingSwap | null = null;
-  try {
-    swap = await loadPendingSwap();
-  } catch (e) {
-    showAlert(e instanceof Error ? e.message : String(e), "error");
-    swap = null;
-  }
-  if (swap) {
-    pendingSwap = swap;
-    pendingRemote = null;
-    const dbgGot = await chrome.storage.local.get("yadaSwapDebug");
-    const dbg = dbgGot.yadaSwapDebug as
-      | {
-          stage?: string;
-          message?: string;
-          balance?: string;
-          rows?: number;
-          mnemonic?: boolean;
-          username?: string;
-          at?: number;
-        }
-      | undefined;
-    let auto = "auto: (background has not reported)";
-    if (dbg?.stage) {
-      auto = "auto: " + dbg.stage;
-      if (dbg.message) auto += ": " + dbg.message;
-      if (dbg.stage === "vault") {
-        auto += `: mnemonic=${dbg.mnemonic ? "yes" : "no"} user=${dbg.username || "—"}`;
-      } else if (dbg.stage === "waiting-usdc") {
-        auto += ": " + (Number(dbg.balance || 0) / 1e6).toFixed(2) + " USDC";
-      } else if (typeof dbg.rows === "number") {
-        auto += ": " + dbg.rows + " rows";
-      }
-      if (dbg.at) auto += " @" + new Date(dbg.at).toLocaleTimeString();
-    }
-    $("requestSummary").textContent = [
-      "action: swap USDC to WYDA",
-      `amount: ${swap.source_amount || "all"}`,
-      `wallet: ${swap.wallet_address || "—"}`,
-      `session: ${swap.session_id || "—"}`,
-      auto,
-    ].join("\n");
-    ($("approveRequestBtn") as HTMLButtonElement).disabled = false;
-    ($("denyRequestBtn") as HTMLButtonElement).disabled = false;
-    showAlert("Pending USDC to WYDA swap", "success");
-    setTab("request");
-    return;
-  }
+  let swapError = "";
+  const swapPromise = loadPendingSwap().catch((e) => {
+    swapError = e instanceof Error ? e.message : String(e);
+    return null;
+  });
   const pageOrigin = await getActiveOrigin();
   const active = await getActiveAuthSessionWithRetry();
   const stored = await chrome.storage.local.get(["yadaPendingAuth", "yadaPendingHome"]);
@@ -589,6 +548,18 @@ async function drainPendingRequestsInner(): Promise<void> {
   } catch {
     /* fall through to the page node */
   }
+  try {
+    const announced = await chrome.storage.local.get("yadaAuthHome");
+    const ann = announced.yadaAuthHome as
+      | { username?: string; home?: string }
+      | undefined;
+    const annName = (ann?.username || "").replace(/^@/, "");
+    const mine = (v.username || "").replace(/^@/, "");
+    if (ann?.home && (!annName || annName === mine)) {
+      const home = normalizeNodeBaseUrl(ann.home);
+      if (home && !bases.some((b) => sameNode(b, home))) bases.push(home);
+    }
+  } catch {}
   const page = await getActiveOrigin();
   if (page && !bases.some((b) => sameNode(b, page))) {
     bases.push(page.replace(/\/+$/, ""));
@@ -597,6 +568,7 @@ async function drainPendingRequestsInner(): Promise<void> {
   let from = "";
   let lastErr = "";
   let checked = 0;
+  let checkedBase = "";
   for (const base of bases) {
     try {
       await ensureNodeAccess(base);
@@ -609,6 +581,7 @@ async function drainPendingRequestsInner(): Promise<void> {
         }
       );
       checked++;
+      if (!checkedBase) checkedBase = base.replace(/\/+$/, "");
       // Prefer the request the active tab started. If that tab cannot be
       // read, still surface a pending request for this identity; approval
       // then requires the 6-digit code shown in the requesting browser.
@@ -632,20 +605,102 @@ async function drainPendingRequestsInner(): Promise<void> {
       lastErr = e instanceof Error ? e.message : String(e);
     }
   }
-  renderPendingRequest(first, from);
   if (first) {
+    renderPendingRequest(first, from);
     showAlert(`Pending ${first.action} for ${first.site}`, "success");
     setTab("request");
-  } else if (!checked) {
-    showAlert(lastErr || "No node to check for auth requests.", "error");
   } else {
-    showAlert("No pending auth requests on this node.", "success");
+    const swap = await swapPromise;
+    if (swap) {
+      pendingSwap = swap;
+      pendingRemote = null;
+      const dbgGot = await chrome.storage.local.get("yadaSwapDebug");
+      const dbg = dbgGot.yadaSwapDebug as
+        | {
+            stage?: string;
+            message?: string;
+            balance?: string;
+            rows?: number;
+            mnemonic?: boolean;
+            username?: string;
+            at?: number;
+          }
+        | undefined;
+      let auto = "auto: (background has not reported)";
+      if (dbg?.stage) {
+        auto = "auto: " + dbg.stage;
+        if (dbg.message) auto += ": " + dbg.message;
+        if (dbg.stage === "vault") {
+          auto += `: mnemonic=${dbg.mnemonic ? "yes" : "no"} user=${dbg.username || "—"}`;
+        } else if (dbg.stage === "waiting-usdc") {
+          auto += ": " + (Number(dbg.balance || 0) / 1e6).toFixed(2) + " USDC";
+        } else if (typeof dbg.rows === "number") {
+          auto += ": " + dbg.rows + " rows";
+        }
+        if (dbg.at) auto += " @" + new Date(dbg.at).toLocaleTimeString();
+      }
+      $("requestSummary").textContent = [
+        "action: swap USDC to WYDA",
+        `amount: ${swap.source_amount || "all"}`,
+        `wallet: ${swap.wallet_address || "—"}`,
+        `session: ${swap.session_id || "—"}`,
+        auto,
+      ].join("\n");
+      ($("approveRequestBtn") as HTMLButtonElement).disabled = false;
+      ($("denyRequestBtn") as HTMLButtonElement).disabled = false;
+      showAlert("Pending USDC to WYDA swap", "success");
+      setTab("request");
+      return;
+    }
+    renderPendingRequest(null, "");
+    if (swapError) {
+      showAlert(swapError, "error");
+    } else {
+      const hint = checked
+        ? await noRequestHint(v, id, checkedBase, "")
+        : await noRequestHint(v, id, bases[0] || "", lastErr || "No node to check for auth requests.");
+      showAlert(hint.text, hint.kind);
+    }
   }
   const busy = await chrome.storage.local.get("yadaApproveBusy");
   if (busy.yadaApproveBusy) {
     setApproveBusy(true);
     showAlert("Approving…", "success");
   }
+}
+
+async function noRequestHint(
+  v: StoredVault,
+  id: VaultIdentity,
+  home: string,
+  failure: string
+): Promise<{ text: string; kind: "error" | "success" }> {
+  if (!v.inceptionDone) {
+    return {
+      text: "This vault is not incepted yet. Open Setup, broadcast inception, then sign in again.",
+      kind: "error",
+    };
+  }
+  const route = home
+    ? await Promise.race([
+        getPasswordHome(home, id.username).catch(() => null),
+        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4000)),
+      ])
+    : null;
+  const onChain = (route?.inception_pkh || "").trim();
+  if (onChain && onChain !== id.k0.address) {
+    return {
+      text: `This vault (${id.k0.address.slice(0, 10)}…) is not the identity registered for @${id.username} (${onChain.slice(0, 10)}…). Use the vault that owns this username.`,
+      kind: "error",
+    };
+  }
+  if (failure) return { text: failure, kind: "error" };
+  return {
+    text: home
+      ? `No pending auth requests on ${home}. Start sign-in again on the site.`
+      : "No pending auth requests.",
+    kind: "success",
+  };
 }
 
 function setApproveBusy(busy: boolean): void {
@@ -1100,6 +1155,10 @@ async function main() {
           return;
         }
         throw new Error(res.body?.message || `broadcast failed (${res.status})`);
+      }
+      if (!(await confirmInceptionVisible({ baseUrl: nodeUrl }, identity))) {
+        const reply = `HTTP ${res.status}${res.body?.message ? ": " + res.body.message : ""}`;
+        throw new Error(`Inception for @${v.username} was sent to ${nodeUrl} (${reply}) but is not visible there. If the username is taken by another key, restore that vault or choose another username; otherwise retry.`);
       }
       identity = identityAfterInception(identity);
       v = {

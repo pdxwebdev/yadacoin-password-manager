@@ -29,6 +29,7 @@ import {
   syncInceptionFromNode,
   broadcastTxns,
   buildInceptionTxn,
+  confirmInceptionVisible,
   createVaultSeed,
   identityAfterInception,
   isAlreadyInceptedError,
@@ -179,12 +180,13 @@ async function canonicalPayoutIdentity(
   const synced = await syncInceptionFromNode(
     { baseUrl: base },
     seeded,
-    { onchainOnly: true }
+    { includeMempool: true }
   );
   if (!synced.aligned) {
     throw new Error(
-      synced.alignError ||
-        "Refusing to pay: the key event tip is not confirmed on-chain"
+      synced.status.incepted
+        ? `Inception for @${v.username} is broadcast but not confirmed in a block yet. The swap signs automatically after it confirms.`
+        : synced.alignError || "Refusing to pay: the key event tip is not confirmed on-chain"
     );
   }
   if (
@@ -275,6 +277,20 @@ async function broadcastInceptionFor(
     const accepted = results.find(
       (r) => r.res && (r.res.ok || isAlreadyInceptedError(r.res.body?.message))
     );
+    if (accepted) {
+      const visible = await confirmInceptionVisible({ baseUrl: accepted.target }, identity);
+      if (!visible) {
+        const rejected = { ...next, nodeUrl: base };
+        await saveVault(rejected);
+        const reply = accepted.res
+          ? `HTTP ${accepted.res.status}${accepted.res.body?.message ? ": " + accepted.res.body.message : ""}`
+          : "no response";
+        return {
+          vault: rejected,
+          error: `Inception for @${v.username} was sent to ${accepted.target} (${reply}) but is not visible there. If the username is taken by another key, restore that vault or choose another username; otherwise retry.`,
+        };
+      }
+    }
     if (accepted) {
       // The pre-inception home pick often falls back to the page/return node
       // because the identity is not announced yet. Once the inception lands,
@@ -756,7 +772,7 @@ async function activePageOrigin(): Promise<string> {
 
 let lastOpenedAuthSession = "";
 function isInteractiveSignIn(action: string | undefined): boolean {
-  return ["operator", "signin", "register"].includes(
+  return ["operator", "signin", "register", "client"].includes(
     String(action || "").toLowerCase()
   );
 }

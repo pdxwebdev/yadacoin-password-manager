@@ -242,6 +242,7 @@ export async function getPasswordHome(
   username_signature?: string;
   deterministic_node_http_base?: string;
   tried?: string[];
+  inception_pkh?: string;
 }> {
   const params = new URLSearchParams({ username });
   if (usernameSignature) params.set("username_signature", usernameSignature);
