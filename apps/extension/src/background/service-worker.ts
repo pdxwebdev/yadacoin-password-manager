@@ -1289,14 +1289,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       session_id?: string;
       origin?: string;
     };
-    void armAutoSwap({
-      wallet_address: String(msg.wallet_address || ""),
-      source_amount: String(msg.source_amount || ""),
-      session_id: String(msg.session_id || ""),
-      origin: String(msg.origin || ""),
-    }).then(() => pollPendingSwap().catch(() => undefined));
-    sendResponse({ ok: true });
-    return false;
+    void (async () => {
+      try {
+        await armAutoSwap({
+          wallet_address: String(msg.wallet_address || ""),
+          source_amount: String(msg.source_amount || ""),
+          session_id: String(msg.session_id || ""),
+          origin: String(msg.origin || ""),
+        });
+        sendResponse({ ok: true });
+        await pollPendingSwap().catch(() => undefined);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+    return true;
   }
 
   if (message.type === "YADA_USE_AUTH_HOME") {

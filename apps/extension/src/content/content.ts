@@ -42,12 +42,35 @@ window.addEventListener("message", (event) => {
   }
 
   if (data.type === "YADA_PENDING_SWAP") {
-    chrome.runtime.sendMessage({
-      type: "YADA_STORE_PENDING_SWAP",
-      session_id: data.session_id,
-      source_amount: data.source_amount,
-      wallet_address: data.wallet_address,
-      origin: window.location.origin,
+    const requestId = String(data.requestId || "");
+    chrome.runtime.sendMessage(
+      {
+        type: "YADA_STORE_PENDING_SWAP",
+        session_id: data.session_id,
+        source_amount: data.source_amount,
+        wallet_address: data.wallet_address,
+        origin: window.location.origin,
+      },
+      (response) => {
+        if (!requestId) return;
+        const err = chrome.runtime.lastError;
+        window.postMessage(
+          {
+            type: "YADA_PENDING_SWAP_RESULT",
+            requestId,
+            ...(err
+              ? { ok: false, message: err.message }
+              : response || { ok: false, message: "no response" }),
+          },
+          location.origin
+        );
+      }
+    );
+  }
+
+  if (data.type === "YADA_POLL_SWAP") {
+    chrome.runtime.sendMessage({ type: "YADA_POLL_SWAP" }, () => {
+      void chrome.runtime.lastError;
     });
   }
 
