@@ -16,7 +16,13 @@ export const BASE_RPC_URLS = [
 ];
 export const BASE_RPC = BASE_RPC_URLS[0];
 export const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
-export const WYDA_POOL = "0x7beCd9Bbe91DE47eD60da5DE70eb280f947Dd44B";
+export const UNISWAP_V2_ROUTER = "0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24";
+export const UNISWAP_V2_FACTORY = "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6";
+export const UNISWAP_V2_PAIR = "0xcC9EDbc800EF150bd302c2f52Ce689918171760F";
+export const UNISWAP_V2_SWAP_ADAPTER = "0x9bBC288388AF2715f72058B2191Ed7fAFB5EC75F";
+// Kept for callers that still use the old name; this is now the Uniswap V2
+// adapter, which exposes the same swapUsdcForWyda/reserve* interface.
+export const WYDA_POOL = UNISWAP_V2_SWAP_ADAPTER;
 export const BASE_WYDA = "0x1E9c172610b6251A1e3Bf916b9Ea47f506072651";
 export const BASE_BRIDGE = "0x762D33a4cc7cCd3102028eab25D1Fb73Beae5cB2";
 
@@ -233,18 +239,18 @@ export async function swapUsdcToWyda(mnemonic: string): Promise<{ approve: strin
   if (usdc === 0n) throw new Error("no USDC on the Base address");
   const eth = BigInt(await rpc("eth_getBalance", [from, "latest"]));
   if (eth === 0n) throw new Error("Send a little ETH for gas to " + from + " before the swap");
-  const reserveUsdc = BigInt(await rpc("eth_call", [{ to: WYDA_POOL, data: "0x5eb94d2a" }, "latest"]));
-  const reserveWyda = BigInt(await rpc("eth_call", [{ to: WYDA_POOL, data: "0x80cf21ce" }, "latest"]));
+  const reserveUsdc = BigInt(await rpc("eth_call", [{ to: UNISWAP_V2_SWAP_ADAPTER, data: "0x5eb94d2a" }, "latest"]));
+  const reserveWyda = BigInt(await rpc("eth_call", [{ to: UNISWAP_V2_SWAP_ADAPTER, data: "0x80cf21ce" }, "latest"]));
   if (reserveUsdc === 0n || reserveWyda === 0n) throw new Error("pool is empty");
   const out = (reserveWyda * usdc) / (reserveUsdc + usdc);
   const minOut = (out * 99n) / 100n;
   const nonce = BigInt(await rpc("eth_getTransactionCount", [from, "pending"]));
   const gasPrice = BigInt(await rpc("eth_gasPrice", []));
   const maxFee = gasPrice * 2n + 1_000_000n;
-  const approveData = "0x095ea7b3" + WYDA_POOL.slice(2).toLowerCase().padStart(64, "0") + pad32(usdc);
+  const approveData = "0x095ea7b3" + UNISWAP_V2_SWAP_ADAPTER.slice(2).toLowerCase().padStart(64, "0") + pad32(usdc);
   const swapData = "0x36480f08" + pad32(usdc) + pad32(minOut);
   const approve = signTx(key, nonce, 80_000n, BASE_USDC, approveData, maxFee);
-  const swap = signTx(key, nonce + 1n, 160_000n, WYDA_POOL, swapData, maxFee);
+  const swap = signTx(key, nonce + 1n, 160_000n, UNISWAP_V2_SWAP_ADAPTER, swapData, maxFee);
   const approveHash = await rpc("eth_sendRawTransaction", [approve]);
   const swapHash = await rpc("eth_sendRawTransaction", [swap]);
   return { approve: approveHash, swap: swapHash, amount: usdc.toString() };

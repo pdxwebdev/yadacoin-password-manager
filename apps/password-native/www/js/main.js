@@ -9600,11 +9600,16 @@ function kelField(entry, name) {
   const nested = entry?.txn?.[name];
   return typeof nested === "string" ? nested : "";
 }
-function latestPublishedKelTip(entries) {
+function kelEntryIsMempool(entry) {
+  return Boolean(entry?.mempool ?? entry?.txn?.mempool);
+}
+function latestPublishedKelTip(entries, opts) {
   if (!Array.isArray(entries))
     return null;
   let best = null;
   for (const entry of entries) {
+    if (!opts?.includeMempool && kelEntryIsMempool(entry))
+      continue;
     const prerotatedKeyHash = kelField(entry, "prerotated_key_hash");
     const publicKeyHash = kelField(entry, "public_key_hash");
     if (!prerotatedKeyHash || !publicKeyHash)
@@ -9639,6 +9644,8 @@ function kelRotationDepth(entries) {
   let inception = 0;
   let rotations = 0;
   for (const e of entries) {
+    if (kelEntryIsMempool(e))
+      continue;
     const prev = e && e.prev_public_key_hash || "";
     if (!prev) {
       if (!inception)
@@ -9649,10 +9656,12 @@ function kelRotationDepth(entries) {
   }
   return inception + rotations;
 }
-async function fetchInceptionStatus(api, publicKeyHex, username) {
+async function fetchInceptionStatus(api, publicKeyHex, username, opts) {
   const q = new URLSearchParams({ public_key: publicKeyHex });
   if (username?.trim())
     q.set("username", username.trim());
+  if (opts?.onchainOnly)
+    q.set("onchain_only", "1");
   let statusProbe = null;
   try {
     const res = await httpJson(api, `/identity-inception-status?${q.toString()}`);
@@ -9673,7 +9682,7 @@ async function fetchInceptionStatus(api, publicKeyHex, username) {
   } catch {
   }
   try {
-    const depth = await fetchKelDepth(api, publicKeyHex);
+    const depth = await fetchKelDepth(api, publicKeyHex, opts?.onchainOnly);
     if (depth >= 1) {
       return {
         incepted: true,
@@ -9696,14 +9705,17 @@ async function fetchInceptionStatus(api, publicKeyHex, username) {
     source: "none"
   };
 }
-async function fetchKelDepth(api, publicKeyHex) {
+async function fetchKelDepth(api, publicKeyHex, onchainOnly = false) {
   try {
     const has = await httpJson(api, `/has-key-event-log?public_key=${encodeURIComponent(publicKeyHex)}`);
     if (has.ok && has.body?.status === true) {
     }
   } catch {
   }
-  const kel = await httpJson(api, `/key-event-log?public_key=${encodeURIComponent(publicKeyHex)}`);
+  const q = new URLSearchParams({ public_key: publicKeyHex });
+  if (onchainOnly)
+    q.set("onchain_only", "1");
+  const kel = await httpJson(api, `/key-event-log?${q.toString()}`);
   if (kel.ok && Array.isArray(kel.body?.key_event_log)) {
     return kelRotationDepth(kel.body.key_event_log);
   }
@@ -9728,10 +9740,15 @@ function identityFromInceptionStatus(identity, status) {
     tipPrevPkh
   };
 }
-async function syncInceptionFromNode(api, identity) {
-  const status = await fetchInceptionStatus(api, identity.k0.publicKeyHex, identity.username);
-  const kel = await httpJson(api, `/key-event-log?public_key=${encodeURIComponent(identity.k0.publicKeyHex)}`);
-  const tip = kel.ok && Array.isArray(kel.body?.key_event_log) ? latestPublishedKelTip(kel.body.key_event_log) : null;
+async function syncInceptionFromNode(api, identity, opts) {
+  const status = await fetchInceptionStatus(api, identity.k0.publicKeyHex, identity.username, opts);
+  const kelQuery = new URLSearchParams({ public_key: identity.k0.publicKeyHex });
+  if (opts?.onchainOnly)
+    kelQuery.set("onchain_only", "1");
+  const kel = await httpJson(api, `/key-event-log?${kelQuery.toString()}`);
+  const tip = kel.ok && Array.isArray(kel.body?.key_event_log) ? latestPublishedKelTip(kel.body.key_event_log, {
+    includeMempool: !!opts?.includeMempool
+  }) : null;
   if (!tip) {
     return {
       identity: identityFromInceptionStatus(identity, status),
@@ -10367,9 +10384,17 @@ var LEGACY_KEYS = {
 
 // ../../packages/core/dist/base-swap.js
 var BASE_CHAIN_ID = 8453;
-var BASE_RPC = "https://mainnet.base.org";
+var BASE_RPC_URLS = [
+  "https://base.rpc.blxrbdn.com",
+  "https://base.llamarpc.com",
+  "https://base.drpc.org",
+  "https://1rpc.io/base",
+  "https://base-mainnet.public.blastapi.io",
+  "https://mainnet.base.org"
+];
+var BASE_RPC = BASE_RPC_URLS[0];
 var BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
-var WYDA_POOL = "0x7beCd9Bbe91DE47eD60da5DE70eb280f947Dd44B";
+var UNISWAP_V2_SWAP_ADAPTER = "0x9bBC288388AF2715f72058B2191Ed7fAFB5EC75F";
 function concat(parts) {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
   let o = 0;
@@ -10421,16 +10446,43 @@ function baseKey(mnemonic) {
     throw new Error("failed to derive Base key");
   return child.privateKey;
 }
+var BASE_RPC_TIMEOUT_MS = 8e3;
+var preferredRpc = 0;
+async function rpcOnce(url, method, params) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), BASE_RPC_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      signal: controller.signal
+    });
+    if (!res.ok)
+      throw new Error("base rpc http " + res.status);
+    const data = await res.json();
+    if (data.error)
+      throw new Error(data.error.message || "base rpc failed");
+    if (typeof data.result !== "string")
+      throw new Error("base rpc empty result");
+    return data.result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 async function rpc(method, params) {
-  const res = await fetch(BASE_RPC, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
-  });
-  const data = await res.json();
-  if (data.error)
-    throw new Error(data.error.message || "base rpc failed");
-  return data.result;
+  let lastErr;
+  for (let i = 0; i < BASE_RPC_URLS.length; i++) {
+    const index = (preferredRpc + i) % BASE_RPC_URLS.length;
+    try {
+      const result = await rpcOnce(BASE_RPC_URLS[index], method, params);
+      preferredRpc = index;
+      return result;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("base rpc failed");
 }
 function recoveryBit(sighash, key, sig) {
   if (typeof sig.recovery === "number")
@@ -10477,8 +10529,8 @@ async function swapUsdcToWyda(mnemonic) {
   const eth = BigInt(await rpc("eth_getBalance", [from, "latest"]));
   if (eth === 0n)
     throw new Error("Send a little ETH for gas to " + from + " before the swap");
-  const reserveUsdc = BigInt(await rpc("eth_call", [{ to: WYDA_POOL, data: "0x5eb94d2a" }, "latest"]));
-  const reserveWyda = BigInt(await rpc("eth_call", [{ to: WYDA_POOL, data: "0x80cf21ce" }, "latest"]));
+  const reserveUsdc = BigInt(await rpc("eth_call", [{ to: UNISWAP_V2_SWAP_ADAPTER, data: "0x5eb94d2a" }, "latest"]));
+  const reserveWyda = BigInt(await rpc("eth_call", [{ to: UNISWAP_V2_SWAP_ADAPTER, data: "0x80cf21ce" }, "latest"]));
   if (reserveUsdc === 0n || reserveWyda === 0n)
     throw new Error("pool is empty");
   const out = reserveWyda * usdc / (reserveUsdc + usdc);
@@ -10486,10 +10538,10 @@ async function swapUsdcToWyda(mnemonic) {
   const nonce = BigInt(await rpc("eth_getTransactionCount", [from, "pending"]));
   const gasPrice = BigInt(await rpc("eth_gasPrice", []));
   const maxFee = gasPrice * 2n + 1000000n;
-  const approveData = "0x095ea7b3" + WYDA_POOL.slice(2).toLowerCase().padStart(64, "0") + pad32(usdc);
+  const approveData = "0x095ea7b3" + UNISWAP_V2_SWAP_ADAPTER.slice(2).toLowerCase().padStart(64, "0") + pad32(usdc);
   const swapData = "0x36480f08" + pad32(usdc) + pad32(minOut);
   const approve = signTx(key, nonce, 80000n, BASE_USDC, approveData, maxFee);
-  const swap = signTx(key, nonce + 1n, 160000n, WYDA_POOL, swapData, maxFee);
+  const swap = signTx(key, nonce + 1n, 160000n, UNISWAP_V2_SWAP_ADAPTER, swapData, maxFee);
   const approveHash = await rpc("eth_sendRawTransaction", [approve]);
   const swapHash = await rpc("eth_sendRawTransaction", [swap]);
   return { approve: approveHash, swap: swapHash, amount: usdc.toString() };
