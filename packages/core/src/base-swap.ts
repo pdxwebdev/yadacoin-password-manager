@@ -24,7 +24,7 @@ export const UNISWAP_V2_SWAP_ADAPTER = "0x9bBC288388AF2715f72058B2191Ed7fAFB5EC7
 // adapter, which exposes the same swapUsdcForWyda/reserve* interface.
 export const WYDA_POOL = UNISWAP_V2_SWAP_ADAPTER;
 export const BASE_WYDA = "0x1E9c172610b6251A1e3Bf916b9Ea47f506072651";
-export const BASE_BRIDGE = "0x762D33a4cc7cCd3102028eab25D1Fb73Beae5cB2";
+export const BASE_BRIDGE = "0x862187E6038139d68D3A2eAdD2098368f414dB57";
 
 function concat(parts: Uint8Array[]): Uint8Array {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
