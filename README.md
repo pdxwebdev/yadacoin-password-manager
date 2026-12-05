@@ -58,7 +58,7 @@ attaches them to a GitHub Release, and uploads when secrets are present:
 | Target | Package / app | Track | Secrets |
 |--------|---------------|--------|---------|
 | Chrome Web Store | extension | upload + submit for review | `CHROME_EXTENSION_ID`, `CHROME_CLIENT_ID`, `CHROME_CLIENT_SECRET`, `CHROME_REFRESH_TOKEN` |
-| Google Play (Password) | `io.yadacoin.passwordrotation` | `internal`, status `draft` | `PASSWORD_ANDROID_KEYSTORE_*`, `PLAY_SERVICE_ACCOUNT_JSON` |
+| Google Play (Password) | `io.yadacoin.passwordrotation` | closed testing track `alpha`, status `completed` (auto-publishes on `password-v*` tags) | `PASSWORD_ANDROID_KEYSTORE_*`, `PLAY_SERVICE_ACCOUNT_JSON` |
 | Google Play (Auth Demo) | `io.yadacoin.passwordrotation.demo` | `internal`, status `draft` | same Android keystore + Play service account |
 | App Store Connect (Password) | `io.yadacoin.passwordrotation` | TestFlight / processing | `BUILD_CERTIFICATE_BASE64`, `P12_PASSWORD`, `PASSWORD_BUILD_PROVISION_PROFILE_BASE64`, `PASSWORD_PROVISIONING_PROFILE_NAME`, `KEYCHAIN_PASSWORD`, `APPLE_TEAM_ID`, plus App Store Connect API key (or username/app-specific password) |
 | App Store Connect (Auth Demo) | `io.yadacoin.passwordrotation.demo` | TestFlight / processing | same cert/team + `DEMO_BUILD_PROVISION_PROFILE_BASE64`, `DEMO_PROVISIONING_PROFILE_NAME` |
