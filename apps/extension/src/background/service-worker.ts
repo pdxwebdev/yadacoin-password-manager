@@ -770,6 +770,21 @@ async function activePageOrigin(): Promise<string> {
   }
 }
 
+async function activeOnrampOrigin(): Promise<string> {
+  try {
+    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const url =
+      tabs.find(
+        (t) => t.url && /^https?:/i.test(t.url) && t.url.includes("/crypto-onramp")
+      )?.url || "";
+    if (!url) return "";
+    return new URL(url).origin.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+const AUTH_POPUP_SHOWN_KEY = "yadaAuthPopupShownFor";
 let lastOpenedAuthSession = "";
 function isInteractiveSignIn(action: string | undefined): boolean {
   return ["operator", "signin", "register", "client"].includes(
@@ -779,10 +794,37 @@ function isInteractiveSignIn(action: string | undefined): boolean {
 /** Surface a delivered sign-in request once instead of waiting for a badge click. */
 async function openAuthPopup(sessionId: string): Promise<void> {
   if (!sessionId || sessionId === lastOpenedAuthSession) return;
-  lastOpenedAuthSession = sessionId;
+  try {
+    const shown = await chrome.storage.local.get(AUTH_POPUP_SHOWN_KEY);
+    if (String(shown[AUTH_POPUP_SHOWN_KEY] || "") === sessionId) return;
+    lastOpenedAuthSession = sessionId;
+    await chrome.storage.local.set({ [AUTH_POPUP_SHOWN_KEY]: sessionId });
+  } catch {
+    return;
+  }
   // Give the requesting page time to persist yadaActiveAuthSession/rp_token
   // from the POST response before the popup looks for it.
   await new Promise((resolve) => setTimeout(resolve, 250));
+  try {
+    await chrome.action.openPopup?.();
+  } catch {
+    /* popup may be unavailable in this browser; the badge still marks it */
+  }
+}
+
+const SWAP_POPUP_SHOWN_KEY = "yadaSwapPopupShownFor";
+let lastOpenedSwapSession = "";
+/** Surface a pending swap once per purchase instead of on every poll. */
+async function openSwapPopup(sessionId: string): Promise<void> {
+  if (!sessionId || sessionId === lastOpenedSwapSession) return;
+  try {
+    const shown = await chrome.storage.local.get(SWAP_POPUP_SHOWN_KEY);
+    if (String(shown[SWAP_POPUP_SHOWN_KEY] || "") === sessionId) return;
+    lastOpenedSwapSession = sessionId;
+    await chrome.storage.local.set({ [SWAP_POPUP_SHOWN_KEY]: sessionId });
+  } catch {
+    return;
+  }
   try {
     await chrome.action.openPopup?.();
   } catch {
@@ -965,12 +1007,12 @@ type PendingSwapRow = {
 async function onrampBases(): Promise<string[]> {
   const stored = await chrome.storage.local.get("yadaOnrampOrigin");
   const origin = String(stored.yadaOnrampOrigin || "").replace(/\/+$/, "");
+  const page = await activeOnrampOrigin();
   const base = (await apiBase().catch(() => "")).replace(/\/+$/, "");
   const bases = new Set<string>();
   if (origin.startsWith("http")) bases.add(origin);
+  if (page.startsWith("http")) bases.add(page);
   if (base.startsWith("http")) bases.add(base);
-  bases.add("http://127.0.0.1:8111");
-  bases.add("http://localhost:8111");
   return [...bases];
 }
 
@@ -1004,24 +1046,65 @@ async function armAutoSwap(input: {
   await chrome.storage.local.set(patch);
 }
 
+type PendingSwapPostResult =
+  | { kind: "ok" }
+  | { kind: "http"; status: number; reason: string }
+  | { kind: "network" };
+
 async function postPendingSwap(saved: Record<string, string>): Promise<void> {
   const bases = await onrampBases();
   const results = await Promise.all(
-    bases.map(async (base) => {
+    bases.map(async (base): Promise<PendingSwapPostResult> => {
       try {
         const res = await fetch(base + "/crypto-onramp/pending-swap", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(saved),
         });
-        return res.ok ? "ok" : String(res.status);
+        if (res.ok) return { kind: "ok" };
+        let reason = "";
+        try {
+          const body = (await res.json()) as { reason?: string; error?: string };
+          reason = String(body.reason || body.error || "");
+        } catch {
+          /* response was not JSON */
+        }
+        return { kind: "http", status: res.status, reason };
       } catch {
-        return "network";
+        return { kind: "network" };
       }
     })
   );
-  if (results.includes("ok")) return;
-  throw new Error("the permit was rejected (" + results.join(", ") + ")");
+  if (results.some((item) => item.kind === "ok")) return;
+  const rejected = results.find(
+    (item): item is { kind: "http"; status: number; reason: string } =>
+      item.kind === "http" && item.status >= 400 && item.status < 500
+  );
+  if (rejected) {
+    const hints: Record<string, string> = {
+      spender_mismatch:
+        "Yada Password is signing an outdated Base bridge. Reload or update the Yada Password extension, then try again.",
+      owner_mismatch:
+        "The active Yada Password wallet does not match the wallet used for this purchase.",
+      row_missing: "This purchase is no longer pending. Start the purchase again from the onramp page.",
+      not_pending: "This swap was already handled.",
+      binding_invalid: "The payout signature was rejected. Reload Yada Password and try again.",
+    };
+    const error = new Error(
+      hints[rejected.reason] ||
+        "the permit was rejected (" +
+          rejected.status +
+          (rejected.reason ? ", " + rejected.reason : "") +
+          ")"
+    ) as Error & { permanent?: boolean; reason?: string };
+    error.permanent = true;
+    error.reason = rejected.reason;
+    throw error;
+  }
+  const statuses = results.map((item) =>
+    item.kind === "http" ? String(item.status) : "network"
+  );
+  throw new Error("could not reach the onramp node (" + statuses.join(", ") + ")");
 }
 
 /**
@@ -1215,13 +1298,22 @@ async function pollPendingSwap(): Promise<void> {
       await chrome.action.setBadgeText({ text: "" });
       return;
     } catch (err) {
+      const permanent = !!(err as Error & { permanent?: boolean }).permanent;
       await markSwapDebug("sign-error", {
         message: err instanceof Error ? err.message : String(err),
+        permanent,
       });
       console.warn("[yada-swap] automatic sign failed", err);
-      await chrome.storage.local.remove(AUTO_SWAP_ARM_KEY).catch(() => undefined);
-      await chrome.alarms.clear(SWAP_RETRY_ALARM).catch(() => undefined);
-      /* fall through to the popup so a failed automatic swap is never silent */
+      if (permanent) {
+        await chrome.storage.local.remove(AUTO_SWAP_ARM_KEY).catch(() => undefined);
+        await chrome.alarms.clear(SWAP_RETRY_ALARM).catch(() => undefined);
+        /* fall through to the popup so a rejected permit is never silent */
+      } else {
+        // Network or RPC hiccup: keep the arm and retry instead of asking the
+        // user to approve the same swap repeatedly.
+        await scheduleSwapRetry();
+        return;
+      }
     }
   }
 
@@ -1244,13 +1336,13 @@ async function pollPendingSwap(): Promise<void> {
     (item) => (item.created || 0) >= recentStart
   );
   if (!recent) return;
+  const origin = arm?.origin || bases[0] || "";
   await chrome.storage.local.set({
     yadaPendingSwap: recent,
-    yadaOnrampOrigin: arm?.origin || bases[0] || "http://localhost:8111",
+    ...(origin ? { yadaOnrampOrigin: origin } : {}),
   });
   await chrome.action.setBadgeText({ text: "1" });
-  const open = chrome.action.openPopup;
-  if (open) await open().catch(() => undefined);
+  await openSwapPopup(String(recent.session_id || ""));
   } finally {
     pollInFlight = false;
   }

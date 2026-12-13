@@ -851,9 +851,6 @@ async function swapOrigins(): Promise<string[]> {
   const v = await loadVault();
   add(v?.nodeUrl);
   for (const origin of await onrampOrigins()) add(origin);
-  add(await getActiveOrigin());
-  add("http://localhost:8111");
-  add("http://127.0.0.1:8111");
   return [...out];
 }
 
