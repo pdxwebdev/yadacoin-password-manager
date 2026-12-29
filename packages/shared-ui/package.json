@@ -13,7 +13,10 @@
     },
     "./styles.css": "./src/styles/base.css"
   },
-  "files": ["dist", "src"],
+  "files": [
+    "dist",
+    "src"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json && cp src/styles/base.css dist/base.css",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -22,5 +25,8 @@
   "license": "YOSL-1.1",
   "devDependencies": {
     "typescript": "^5.6.0"
+  },
+  "dependencies": {
+    "@yadacoin/password-core": "0.2.0"
   }
 }

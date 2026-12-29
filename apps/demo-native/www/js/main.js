@@ -2598,6 +2598,17 @@ function normalizeSiteId(siteId2) {
   }
 }
 
+// ../../packages/core/dist/base-swap.js
+var BASE_RPC_URLS = [
+  "https://base.rpc.blxrbdn.com",
+  "https://base.llamarpc.com",
+  "https://base.drpc.org",
+  "https://1rpc.io/base",
+  "https://base-mainnet.public.blastapi.io",
+  "https://mainnet.base.org"
+];
+var BASE_RPC = BASE_RPC_URLS[0];
+
 // ../../packages/core/dist/deeplink.js
 var DEMO_APP_SITE_ID = "yadademo://app";
 

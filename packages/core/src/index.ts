@@ -12,3 +12,5 @@ export * from "./caller-identity.js";
 export * from "./auth-session.js";
 export * from "./box.js";
 export * from "./network-topology.js";
+export * from "./pq.js";
+export * from "./pqWallet.js";

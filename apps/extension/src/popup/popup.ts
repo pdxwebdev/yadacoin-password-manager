@@ -30,6 +30,7 @@ import {
   type StoredVault,
   type VaultIdentity,
 } from "@yadacoin/password-core";
+import { mountWalletPanel } from "@yadacoin/password-shared-ui";
 import { bootTheme } from "../shared/theme-boot.js";
 import { resolveHomeApiBase } from "../shared/home.js";
 import { loadSettings } from "../shared/settings.js";
@@ -295,6 +296,19 @@ function storeSite(site: SiteRegistration): StoredSite {
   };
 }
 
+let walletPanel: ReturnType<typeof mountWalletPanel> | null = null;
+
+function ensureWalletPanel(): ReturnType<typeof mountWalletPanel> {
+  if (!walletPanel) {
+    walletPanel = mountWalletPanel({
+      container: $("walletMount"),
+      getVault: loadVault,
+      resolveNodeUrl: async (v) => getApiBase(v?.username),
+    });
+  }
+  return walletPanel;
+}
+
 function setTab(name: string) {
   for (const btn of document.querySelectorAll<HTMLButtonElement>(".pm-tab")) {
     btn.setAttribute("aria-selected", btn.dataset.tab === name ? "true" : "false");
@@ -303,6 +317,8 @@ function setTab(name: string) {
   $("panel-setup").hidden = name !== "setup";
   $("panel-site").hidden = name !== "site";
   $("panel-status").hidden = name !== "status";
+  $("panel-wallet").hidden = name !== "wallet";
+  if (name === "wallet") void ensureWalletPanel().refresh();
 }
 
 function fillFormFromVault(v: StoredVault | null) {

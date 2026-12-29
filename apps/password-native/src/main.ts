@@ -54,7 +54,7 @@ import {
   type VaultStorageBackend,
   type VerifyCallerResult,
 } from "@yadacoin/password-core";
-import { applyTheme, resolveTheme } from "@yadacoin/password-shared-ui";
+import { applyTheme, mountWalletPanel, resolveTheme } from "@yadacoin/password-shared-ui";
 import { CallerIdentity } from "./caller-plugin";
 
 function createNativeVaultBackend(): VaultStorageBackend {
@@ -332,6 +332,19 @@ async function ensureIncepted(v: StoredVault): Promise<StoredVault> {
   }
 }
 
+let walletPanel: ReturnType<typeof mountWalletPanel> | null = null;
+
+function ensureWalletPanel(): ReturnType<typeof mountWalletPanel> {
+  if (!walletPanel) {
+    walletPanel = mountWalletPanel({
+      container: $("walletMount"),
+      getVault: loadVault,
+      resolveNodeUrl: async (v) => resolveNodeUrl(v?.nodeUrl || defaultNodeUrl()),
+    });
+  }
+  return walletPanel;
+}
+
 function setTab(name: string) {
   for (const b of document.querySelectorAll<HTMLButtonElement>(".tab")) {
     b.setAttribute("aria-selected", b.dataset.tab === name ? "true" : "false");
@@ -339,6 +352,8 @@ function setTab(name: string) {
   $("panel-home").hidden = name !== "home";
   $("panel-vault").hidden = name !== "vault";
   $("panel-request").hidden = name !== "request";
+  $("panel-wallet").hidden = name !== "wallet";
+  if (name === "wallet") void ensureWalletPanel().refresh();
 }
 
 const CODE_ACTIONS = new Set(["operator", "signin", "register"]);

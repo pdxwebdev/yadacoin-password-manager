@@ -1,6 +1,6 @@
 /** Remote auth session (webview username handoff) HTTP helpers. */
 
-import { signMessage } from "./transaction";
+import { signMessage } from "./transaction.js";
 
 export type RemoteAuthAction = "signin" | "register" | "status" | "operator" | "client" | "storage";
 
